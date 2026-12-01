@@ -84,12 +84,15 @@ def _detail_boxes(conn: sqlite3.Connection, waybill_id: int) -> list[str]:
     ]
 
 
-def _upsert_state_done(conn: sqlite3.Connection, code: str) -> None:
+def _clear_state_row(conn: sqlite3.Connection, code: str) -> None:
+    """明细提交后把该单移出进度表。
+
+    进度表只存未迁单（pending/processing/failed）。与明细写入处于同一个事务：
+    明细回滚时这条 DELETE 一并回滚，该单在进度表里仍是未完成状态。
+    扫描端先物化的单在此处提交后立即算完成（计数来自明细表，同一已提交状态）。
+    """
     conn.execute(
-        "INSERT INTO backfill_state(waybill_code, state, updated_at) "
-        "VALUES (?, 'done', datetime('now')) "
-        "ON CONFLICT(waybill_code) DO UPDATE SET state='done', error=NULL, "
-        "updated_at=datetime('now')",
+        "DELETE FROM backfill_state WHERE waybill_code = ?",
         (code,),
     )
 
@@ -99,11 +102,12 @@ def materialize_locked(conn: sqlite3.Connection, code: str) -> bool:
 
     返回 True 表示本次新物化；False 表示明细已存在（在线改箱抢先物化、或重复回填）。
     已存在时绝不重写明细——这是"回填不能把已移除箱号写回来"的关键保证。
+    两种情况下该单都应从进度表移除（已迁单不回流）。
     """
     existing = _detail_row(conn, code)
     if existing is not None:
-        # 明细为准：只补登回填状态，箱号一个都不动
-        _upsert_state_done(conn, code)
+        # 明细为准：箱号一个都不动，只把该单移出进度表
+        _clear_state_row(conn, code)
         return False
 
     legacy = _legacy_row(conn, code)
@@ -120,7 +124,7 @@ def materialize_locked(conn: sqlite3.Connection, code: str) -> bool:
         "INSERT INTO waybill_boxes(waybill_id, box_no, position) VALUES (?, ?, ?)",
         [(waybill_id, box, idx) for idx, box in enumerate(boxes)],
     )
-    _upsert_state_done(conn, code)
+    _clear_state_row(conn, code)
     return True
 
 
@@ -246,7 +250,7 @@ def create_waybill(code: str, boxes: list[str]) -> dict:
             "INSERT INTO waybill_boxes(waybill_id, box_no, position) VALUES (?, ?, ?)",
             [(waybill_id, box, idx) for idx, box in enumerate(boxes)],
         )
-        _upsert_state_done(conn, code)
+        _clear_state_row(conn, code)
         view = _view_from_conn(conn, code)
     return view
 

@@ -163,6 +163,117 @@ def main() -> int:
               and all(f"BOX-LIVE-{i}" in w6["boxes"] for i in range(10)),
               f"mid={mid_st}, final={final_st}, w6_rev={w6['revision']}")
 
+        # ---- F. 进度表只存未迁单（新口径）----
+        boxes4 = os.path.join(tmp, "boxes4.db")
+        os.environ["BOXES_DB_PATH"] = boxes4
+        object.__setattr__(settings, "boxes_db_path", boxes4)
+        init_db()
+        backfill.seed_pending()
+
+        # F1 物化回滚：未物化运单的过期提交，明细与进度行清理一起回滚，仍是未完成
+        r = c.put("/api/legacy/waybills/WB0006/boxes",
+                  json={"expected_revision": 999, "boxes": ["X"]})
+        check("F1 过期提交409且明细回滚", r.status_code == 409)
+        st = c.get("/api/admin/backfill/status").json()
+        with sqlite3.connect(boxes4) as cc:
+            wb_n = cc.execute("SELECT COUNT(*) FROM waybills").fetchone()[0]
+            row = cc.execute(
+                "SELECT state FROM backfill_state WHERE waybill_code='WB0006'"
+            ).fetchone()
+        check("F2 回滚后该单仍未完成", wb_n == 0 and row == ("pending",) and st["done"] == 0,
+              f"wb_n={wb_n}, row={row}, st={st}")
+
+        # F3 扫描端先物化：提交后立即算完成，且进度表不留行
+        c.delete("/api/scan/waybills/WB0005/boxes/BOX-E3")
+        st = c.get("/api/admin/backfill/status").json()
+        with sqlite3.connect(boxes4) as cc:
+            row = cc.execute(
+                "SELECT COUNT(*) FROM backfill_state WHERE waybill_code='WB0005'"
+            ).fetchone()[0]
+        check("F3 扫描写入提交即完成", st["done"] == 1 and st["pending"] == 5 and row == 0, str(st))
+
+        # F4 先前认领的回填晚报失败：单已迁成明细，failed 不能写回
+        with sqlite3.connect(boxes4) as cc:
+            cc.execute(
+                "UPDATE backfill_state SET state='processing' WHERE waybill_code='WB0004'"
+            )
+            cc.commit()
+        c.post("/api/scan/waybills/WB0004/boxes", json={"box_no": "BOX-D9"})
+        marked = backfill._mark_failed("WB0004", "late failure after commit")
+        with sqlite3.connect(boxes4) as cc:
+            row = cc.execute(
+                "SELECT state FROM backfill_state WHERE waybill_code='WB0004'"
+            ).fetchone()
+        check("F4 晚报失败不回流已迁单", marked is False and row is None
+              and c.get("/api/admin/backfill/status").json()["failed"] == 0)
+
+        # F5 旧库补登待办：只登记没有明细的新单，已迁单不回流
+        with sqlite3.connect(legacy_path) as cc:
+            cc.execute(
+                "INSERT INTO legacy_waybills(code, boxes_csv, revision) "
+                "VALUES ('WB0007', 'BOX-K1,BOX-K2', 1)"
+            )
+            cc.commit()
+        inserted = backfill.seed_pending()
+        with sqlite3.connect(boxes4) as cc:
+            rows = {r[0]: r[1] for r in cc.execute(
+                "SELECT waybill_code, state FROM backfill_state").fetchall()}
+        check("F5 补登只加未迁新单", inserted == 1 and rows.get("WB0007") == "pending"
+              and "WB0005" not in rows and "WB0004" not in rows, str(rows))
+
+        # F6 跑完后进度表清空，完成数全部来自明细表，计数同口径
+        rest = c.post("/api/admin/backfill/run?batch_size=50").json()
+        with sqlite3.connect(boxes4) as cc:
+            open_states = cc.execute("SELECT COUNT(*) FROM backfill_state").fetchone()[0]
+            detail_n = cc.execute("SELECT COUNT(*) FROM waybills").fetchone()[0]
+        final_st = c.get("/api/admin/backfill/status").json()
+        check("F6 完成后进度表只含未迁单（此处为空）",
+              rest["finished"] and open_states == 0 and detail_n == 7
+              and final_st["done"] == 7 and final_st["total_known"] == 7
+              and final_st["pending"] == 0, str(final_st))
+
+        # F7 存量升级：旧四态表（含 done）重建为三态，已迁单清出、未迁单可续跑
+        boxes5 = os.path.join(tmp, "boxes5.db")
+        with sqlite3.connect(boxes5) as cc:
+            cc.executescript(
+                """
+                CREATE TABLE waybills (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT UNIQUE, revision INTEGER, materialized_at TEXT DEFAULT (datetime('now')));
+                CREATE TABLE waybill_boxes (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    waybill_id INTEGER, box_no TEXT, position INTEGER);
+                CREATE TABLE backfill_state (waybill_code TEXT PRIMARY KEY, state TEXT
+                    CHECK (state IN ('pending','processing','done','failed')), error TEXT,
+                    updated_at TEXT DEFAULT (datetime('now')));
+                INSERT INTO waybills(code, revision) VALUES ('WB0001', 1);
+                INSERT INTO waybill_boxes(waybill_id, box_no, position) VALUES (1, 'KEEP', 0);
+                INSERT INTO backfill_state VALUES ('WB0001','done',NULL,datetime('now'));
+                INSERT INTO backfill_state VALUES ('WB0002','pending',NULL,datetime('now'));
+                INSERT INTO backfill_state VALUES ('WB0003','processing',NULL,datetime('now'));
+                """
+            )
+            cc.commit()
+        os.environ["BOXES_DB_PATH"] = boxes5
+        object.__setattr__(settings, "boxes_db_path", boxes5)
+        init_db()
+        with sqlite3.connect(boxes5) as cc:
+            schema = cc.execute(
+                "SELECT sql FROM sqlite_master WHERE name='backfill_state'"
+            ).fetchone()[0]
+            states = dict(cc.execute(
+                "SELECT waybill_code, state FROM backfill_state").fetchall())
+            kept = cc.execute(
+                "SELECT box_no FROM waybill_boxes WHERE waybill_id=1"
+            ).fetchone()[0]
+        check("F7 存量升级清已迁单、回收processing、明细不动",
+              "'done'" not in schema and states == {"WB0002": "pending", "WB0003": "pending"}
+              and kept == "KEEP", str(states))
+        c.post("/api/admin/backfill/run?batch_size=50")
+        with sqlite3.connect(boxes5) as cc:
+            left = cc.execute("SELECT COUNT(*) FROM backfill_state").fetchone()[0]
+            detail_n = cc.execute("SELECT COUNT(*) FROM waybills").fetchone()[0]
+        check("F8 升级后未迁单按原规则续跑完成", left == 0 and detail_n == 7
+              and c.get("/api/admin/backfill/status").json()["done"] == 7)
+
     n_fail = sum(1 for r in results if r[0] == FAIL)
     print(f"\n冒烟自测结束: {len(results) - n_fail}/{len(results)} 通过"
           + (f"，失败 {n_fail}" if n_fail else "，全部通过"))

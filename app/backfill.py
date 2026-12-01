@@ -1,10 +1,12 @@
 """分批回填。
 
-状态机：pending -> processing -> done / failed
+状态机（进度表只跟踪**未迁单**）：pending -> processing -> 移出表 / failed
   * 认领与物化分开事务：每张运单独立提交，批内单张失败不影响其他运单；
-  * 物化复用 services.materialize_locked，明细已存在则跳过（只补登 done），
-    因此在线改箱过的运单不会被旧字符串覆盖；
-  * 进度全部落盘在 backfill_state，后台线程只做"不断跑小批次"，进程重启后可继续。
+  * 物化复用 services.materialize_locked：明细已存在则跳过，且该单会被移出进度表，
+    因此在线改箱过的运单不会被旧字符串覆盖，已迁单也不会回流进进度表；
+  * 完成量以明细表 waybills 的已提交行为准，进度表只留 pending/processing/failed，
+    进度接口的完成/未完成计数在同一只读快照里取，口径一致；
+  * 后台线程只做"不断跑小批次"，进程重启后 init_db 回收 processing 即可继续。
 """
 from __future__ import annotations
 
@@ -18,19 +20,24 @@ from .services import WaybillNotFound, materialize_locked
 
 
 def seed_pending() -> int:
-    """把旧库中尚未登记回填状态的运单登记为 pending。返回新增条数。"""
+    """把旧库中既未登记进度、又没有明细的运单登记为 pending。返回新增条数。
+
+    已有明细（已迁单）的旧库运单不会再被写回进度表——即使它是"下次从旧库补登"
+    时才第一次出现的单号。
+    """
     inserted = 0
     with write_lock, get_conn() as conn, transaction(conn):
-        legacy_codes = [
-            r["code"]
-            for r in conn.execute("SELECT code FROM legacy.legacy_waybills").fetchall()
-        ]
-        for code in legacy_codes:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO backfill_state(waybill_code, state) VALUES (?, 'pending')",
-                (code,),
+        rows = conn.execute(
+            "SELECT l.code FROM legacy.legacy_waybills l "
+            "WHERE NOT EXISTS (SELECT 1 FROM backfill_state s WHERE s.waybill_code = l.code) "
+            "AND NOT EXISTS (SELECT 1 FROM waybills w WHERE w.code = l.code)"
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                "INSERT INTO backfill_state(waybill_code, state) VALUES (?, 'pending')",
+                (row["code"],),
             )
-            inserted += cur.rowcount
+            inserted += 1
     return inserted
 
 
@@ -51,13 +58,31 @@ def claim_batch(batch_size: int) -> list[str]:
     return codes
 
 
-def _mark_failed(code: str, error: str) -> None:
+def _mark_failed(code: str, error: str) -> bool:
+    """把仍未迁移的认领单标记为 failed。
+
+    返回 True 表示落了 failed；False 表示该单明细已提交（被扫描端/其他路径抢先
+    物化），此时**绝不**把已迁单写回进度表——先前认领的回填晚报失败也不行。
+    """
     with write_lock, get_conn() as conn, transaction(conn):
-        conn.execute(
+        existing = conn.execute(
+            "SELECT 1 FROM waybills WHERE code = ?", (code,)
+        ).fetchone()
+        if existing is not None:
+            # 已迁单：清掉可能残留的 processing 行后直接返回，不写 failed
+            conn.execute(
+                "DELETE FROM backfill_state WHERE waybill_code = ?", (code,)
+            )
+            return False
+        cur = conn.execute(
             "UPDATE backfill_state SET state='failed', error=?, "
             "updated_at=datetime('now') WHERE waybill_code=?",
             (error[:500], code),
         )
+        if cur.rowcount == 0:
+            # 进度行已不在（例如被物化事务顺带删除），同样不能凭空插回
+            return False
+        return True
 
 
 def run_batch(batch_size: int) -> dict[str, Any]:
@@ -79,11 +104,12 @@ def run_batch(batch_size: int) -> dict[str, Any]:
             else:
                 skipped += 1
         except WaybillNotFound:
-            failed += 1
-            _mark_failed(code, "旧库与新库均不存在该运单")
+            # 旧库与新库都没有：只有在确认明细不存在时才会真正落 failed
+            if _mark_failed(code, "旧库与新库均不存在该运单"):
+                failed += 1
         except Exception as exc:  # 单张失败落 failed，批次继续
-            failed += 1
-            _mark_failed(code, f"{type(exc).__name__}: {exc}")
+            if _mark_failed(code, f"{type(exc).__name__}: {exc}"):
+                failed += 1
 
     status = get_status()
     return {
@@ -101,30 +127,47 @@ def run_batch(batch_size: int) -> dict[str, Any]:
 def retry_failed() -> int:
     """把 failed 重新置回 pending，下一批继续尝试。"""
     with write_lock, get_conn() as conn, transaction(conn):
+        # 双保险：failed 行本就只对应未迁单，这里再排除一次已有明细的单
         cur = conn.execute(
             "UPDATE backfill_state SET state='pending', error=NULL, "
-            "updated_at=datetime('now') WHERE state='failed'"
+            "updated_at=datetime('now') WHERE state='failed' "
+            "AND NOT EXISTS (SELECT 1 FROM waybills w WHERE w.code = backfill_state.waybill_code)"
         )
         return cur.rowcount
 
 
 def get_status() -> dict[str, int]:
+    """进度计数：完成与未完成来自同一只读快照，口径天然一致。
+
+    - pending/processing/failed 来自进度表（只存未迁单）；
+    - done 来自明细表 waybills 的已提交行（扫描端先物化的单提交后立即计入）；
+    - total_known = 已迁 + 未迁，和旧版字段含义保持一致。
+    """
     with get_conn() as conn:
-        counts = {
-            r["state"]: r["n"]
-            for r in conn.execute(
-                "SELECT state, COUNT(*) AS n FROM backfill_state GROUP BY state"
-            ).fetchall()
-        }
-        legacy_total = conn.execute(
-            "SELECT COUNT(*) AS n FROM legacy.legacy_waybills"
-        ).fetchone()["n"]
+        # 单条只读事务：所有计数读同一个快照，不会出现"明细已提交但进度还没更新"的撕裂读数
+        conn.execute("BEGIN")
+        try:
+            counts = {
+                r["state"]: r["n"]
+                for r in conn.execute(
+                    "SELECT state, COUNT(*) AS n FROM backfill_state GROUP BY state"
+                ).fetchall()
+            }
+            done = conn.execute("SELECT COUNT(*) AS n FROM waybills").fetchone()["n"]
+            legacy_total = conn.execute(
+                "SELECT COUNT(*) AS n FROM legacy.legacy_waybills"
+            ).fetchone()["n"]
+        finally:
+            conn.execute("ROLLBACK")
+    pending = counts.get("pending", 0)
+    processing = counts.get("processing", 0)
+    failed = counts.get("failed", 0)
     return {
-        "pending": counts.get("pending", 0),
-        "processing": counts.get("processing", 0),
-        "done": counts.get("done", 0),
-        "failed": counts.get("failed", 0),
-        "total_known": sum(counts.values()),
+        "pending": pending,
+        "processing": processing,
+        "done": done,
+        "failed": failed,
+        "total_known": pending + processing + failed + done,
         "legacy_total": legacy_total,
         "background_running": int(_runner.running),
     }

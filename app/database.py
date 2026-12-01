@@ -44,7 +44,13 @@ def attach_legacy(conn: sqlite3.Connection) -> None:
 
 
 def init_db() -> None:
-    """新库建表，并把上次进程崩溃时残留的 processing 回收为 pending。"""
+    """新库建表，并完成进度表升级与崩溃回收。
+
+    进度表 ``backfill_state`` 只跟踪**未迁单**（pending/processing/failed）：
+      * 存量库升级：旧版四态表（含 done）重建为三态表，已有明细的单一律清出进度表；
+      * 重启回收：残留 processing 回到 pending，物化幂等可续跑。
+    完成量不再落在进度表，而由明细表 ``waybills`` 的已提交行统计。
+    """
     conn = _connect_main()
     try:
         conn.executescript(
@@ -70,7 +76,7 @@ def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS backfill_state (
                 waybill_code TEXT PRIMARY KEY,
-                state        TEXT NOT NULL CHECK (state IN ('pending','processing','done','failed')),
+                state        TEXT NOT NULL CHECK (state IN ('pending','processing','failed')),
                 error        TEXT,
                 updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -79,11 +85,57 @@ def init_db() -> None:
                 ON backfill_state(state);
             """
         )
-        # 重启续跑：没有正常跑完的批次重新回到待处理（物化本身幂等，重做无副作用）
-        conn.execute(
-            "UPDATE backfill_state SET state='pending', error=NULL, "
-            "updated_at=datetime('now') WHERE state='processing'"
-        )
+        # 升级与回收放进同一个立即事务，要么全部生效要么全部回滚。
+        # 注意：不能用 executescript 做重建——它会先隐式提交当前事务。
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            schema_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' "
+                "AND name='backfill_state'"
+            ).fetchone()
+            schema_sql = schema_row["sql"] if schema_row else ""
+            if "'done'" in schema_sql:
+                # 旧版四态表升级：先把已有明细（已迁单）的进度记录清掉，
+                # 再把表重建为只含 pending/processing/failed 的三态表。
+                conn.execute(
+                    "DELETE FROM backfill_state WHERE waybill_code IN "
+                    "(SELECT code FROM waybills)"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE backfill_state_new (
+                        waybill_code TEXT PRIMARY KEY,
+                        state        TEXT NOT NULL CHECK (state IN ('pending','processing','failed')),
+                        error        TEXT,
+                        updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO backfill_state_new(waybill_code, state, error, updated_at) "
+                    "SELECT waybill_code, state, error, updated_at FROM backfill_state "
+                    "WHERE state IN ('pending','processing','failed')"
+                )
+                conn.execute("DROP TABLE backfill_state")
+                conn.execute("ALTER TABLE backfill_state_new RENAME TO backfill_state")
+                conn.execute(
+                    "CREATE INDEX idx_backfill_state_state ON backfill_state(state)"
+                )
+            else:
+                # 新结构下的自愈清理：只要明细已提交，进度表就不该再留该单
+                conn.execute(
+                    "DELETE FROM backfill_state WHERE waybill_code IN "
+                    "(SELECT code FROM waybills)"
+                )
+            # 重启续跑：没有正常跑完的批次重新回到待处理（物化本身幂等，重做无副作用）
+            conn.execute(
+                "UPDATE backfill_state SET state='pending', error=NULL, "
+                "updated_at=datetime('now') WHERE state='processing'"
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
     finally:
         conn.close()
 
